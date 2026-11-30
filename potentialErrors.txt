@@ -1,0 +1,8 @@
+ENG_*
+  only for 1/2
+IRQ_ENGINE
+  only for 1/2
+spinlock
+  does not prevent interrupts
+ring 
+  may rotate while writting data
