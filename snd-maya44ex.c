@@ -107,9 +107,6 @@ MODULE_PARM_DESC  (unverified_rates,
 #define ENG_OUT12              2
 #define ENG_OUT34              3
 
-#define ENGINE_PAIR(n)       ((n) & 1)
-#define ENGINE_DIRECTION(n) (((n) >> 1) & 1)
-
 #define RING_BYTES             0x4000
 #define PERIOD_BYTES           0x2000
 #define FRAME_BYTES            8 /* stereo, 32 bit per sample */
@@ -862,15 +859,17 @@ static irqreturn_t maya_interrupt(int irq, void *dev_id)
     for (j = 0; j < NUM_DIRECTIONS; j++)
       if (chip->stream[i][j].running)
         elapsed[i][j] = chip->stream[i][j].substream;
+      else
+        elapsed[i][j] = NULL;
   spin_unlock_irqrestore(&chip->lock, flags);
 
-  /* all rings advance in lockstep with the interrupt engine */
-  for (n = 0; n < NUM_ENGINES; n++){
-    if (cause & BIT(n)){
-      i = n & 1;
-      j = n >> 1;
-      if (elapsed[i][j]) {
-        snd_pcm_period_elapsed(elapsed[i][j]);
+  for (i = 0; i < NUM_PAIRS; i++){
+    for (j = 0; j < NUM_DIRECTIONS; j++){
+      if (elapsed[i][j]){
+        n = maya_engine_of(elapsed[i][j]);
+        if (cause & BIT(n)){
+          snd_pcm_period_elapsed(elapsed[i][j]);
+        }
       }
     }
   }
