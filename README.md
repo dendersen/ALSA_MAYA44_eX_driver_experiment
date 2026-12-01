@@ -23,5 +23,8 @@ package if the script reports missing headers.
 - Mixer: per-codec DAC volume/switch and ADC gain.
 - Register map derived from traces of the vendor Windows driver, not vendor docs.
   Input mapping, input routing/phantom power and S/PDIF are not supported.
-- Hardware is a shared-clock group: streams must use the same rate.
+- DMA engines start and stop independently from their own frame zero. Streams
+  share a sample clock and must use the same rate while running. There is no
+  known atomic hardware start: separately triggered (including ALSA-linked)
+  streams are not guaranteed to be sample-aligned.
 - Suspend/resume implemented but untested.

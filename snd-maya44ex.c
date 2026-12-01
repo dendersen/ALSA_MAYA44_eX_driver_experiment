@@ -14,8 +14,8 @@
  *    periods, described by a scatter/gather table.
  *  - Engines 2/3 are outputs 1/2 and 3/4; engines 0/1 are inputs 1/2 and 3/4
  *    (input mapping inferred).
- *  - The engines start and stop as one group and share one sample clock. Only
- *    engine 2 raises the period interrupt.
+ *  - The engines have independent positions and start/stop controls, but share
+ *    one sample clock.
  *  - Two WM8776 codecs (bus addresses 0x34 and 0x36) sit behind a serial
  *    master in the ES7010L.
  */
@@ -27,7 +27,6 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mutex.h>
-#include <linux/slab.h>
 #include <linux/uio.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -179,7 +178,6 @@ static const u16 maya_codec_init[][2] = {
 struct maya_stream {
   struct snd_pcm_substream *substream;
   bool running;
-  unsigned int base; /* ring frame that corresponds to ALSA frame 0 */
 };
 
 struct maya44ex {
@@ -193,7 +191,6 @@ struct maya44ex {
 
   struct snd_dma_buffer ring[NUM_ENGINES];
   struct snd_dma_buffer tables;
-  u8 *scratch;
 
   struct snd_pcm *pcm[NUM_PAIRS];
   struct maya_stream stream[NUM_PAIRS][NUM_DIRECTIONS]; /* [pair][direction] */
@@ -357,7 +354,7 @@ static int maya_codec_write(struct maya44ex *chip, int codec, u8 reg, u16 val)
 }
 
 /*
- * DMA engine group
+ * DMA engines and shared clock
  */
 
 /**
@@ -413,6 +410,21 @@ static void maya_engine_start(struct maya44ex *chip, int n)
 }
 
 /**
+ * @brief Stop and reset one DMA engine.
+ * @param chip Card state.
+ * @param n Engine index.
+ */
+static void maya_engine_stop(struct maya44ex *chip, int n)
+{
+  u32 b = ENG_BASE(n);
+
+  maya_w8(chip, b + ENG_CTRL, 1);
+  maya_r32(chip, b + ENG_CTRL);
+  maya_w8(chip, b + ENG_CTRL, 0);
+  maya_w8(chip, ENG_STATE(n), 2);
+}
+
+/**
  * @brief Program the shared clock for an allowed rate.
  * @param chip Card state.
  * @param rate Sample rate in Hz.
@@ -439,17 +451,15 @@ static int maya_set_rate(struct maya44ex *chip, unsigned int rate)
 }
 
 /**
- * @brief Configure and start all DMA engines at chip->rate.
+ * @brief Configure shared DMA resources and the clock at chip->rate.
  * @param chip Card state.
  * @return 0 on success, or a negative error if the rate is not allowed.
  *
  * Called with chip->lock held.
  */
-static int maya_group_start(struct maya44ex *chip)
+static int maya_group_setup(struct maya44ex *chip)
 {
-  static const int setup_order[NUM_ENGINES] = { 2, 3, 0, 1 };
-  static const int start_order[NUM_ENGINES] = { 1, 0, 3, 2 };
-  int i, err;
+  int err;
 
   maya_w32(chip, REG_DMA_GLOBAL, 0x50078000);
   maya_w16(chip, REG_DMA_GLOBAL2, 0x301);
@@ -461,15 +471,9 @@ static int maya_group_start(struct maya44ex *chip)
   maya_w32(chip, REG_SHARED_TABLE,
      lower_32_bits(chip->tables.addr + SHARED_OFFSET));
 
-  for (i = 0; i < NUM_ENGINES; i++)
-    maya_engine_setup(chip, setup_order[i]);
-
   err = maya_set_rate(chip, chip->rate);
   if (err)
     return err;
-
-  for (i = 0; i < NUM_ENGINES; i++)
-    maya_engine_start(chip, start_order[i]);
 
   chip->group_running = true;
   return 0;
@@ -487,14 +491,8 @@ static void maya_group_stop(struct maya44ex *chip)
 
   if (!chip->group_running)
     return;
-  for (n = 0; n < NUM_ENGINES; n++) {
-    u32 b = ENG_BASE(n);
-
-    maya_w8(chip, b + ENG_CTRL, 1);
-    maya_r32(chip, b + ENG_CTRL);
-    maya_w8(chip, b + ENG_CTRL, 0);
-    maya_w8(chip, ENG_STATE(n), 2);
-  }
+  for (n = 0; n < NUM_ENGINES; n++)
+    maya_engine_stop(chip, n);
   maya_w32(chip, REG_CLOCK_SEL, 0);
   maya_w32(chip, REG_CLOCK_STAT, 0);
   chip->group_running = false;
@@ -519,8 +517,9 @@ static unsigned int maya_engine_frames(struct maya44ex *chip, int n)
  * PCM
  *
  * Each of the two stereo pairs is its own PCM device. The playback/capture
- * rings are filled by the .copy/.fill_silence callbacks; a stream that starts
- * while the group is already running joins at the ring's current position.
+ * rings are filled by the .copy/.fill_silence callbacks. Each stream starts
+ * its own engine from frame zero; independently triggered streams are not
+ * sample-synchronized.
  */
 
 static const struct snd_pcm_hardware maya_pcm_hw = {
@@ -621,38 +620,20 @@ static int maya_pcm_hw_params(struct snd_pcm_substream *ss,
 }
 
 /**
- * @brief Reset the stream position and clear the playback ring before use.
+ * @brief Clear the playback ring before use.
  * @param ss ALSA substream being prepared.
  * @return Always 0.
  */
 static int maya_pcm_prepare(struct snd_pcm_substream *ss)
 {
   struct maya44ex *chip = snd_pcm_substream_chip(ss);
-  struct maya_stream *st = maya_stream_of(chip, ss);
   unsigned long flags;
 
   spin_lock_irqsave(&chip->lock, flags);
-  st->base = 0;
   if (ss->stream == SNDRV_PCM_STREAM_PLAYBACK)
     memset(chip->ring[maya_engine_of(ss)].area, 0, RING_BYTES);
   spin_unlock_irqrestore(&chip->lock, flags);
   return 0;
-}
-
-/**
- * @brief Rotate a ring so its former frame 0 lands at frame base.
- * @param chip Card state.
- * @param eng Engine index.
- * @param base Destination frame for the former frame 0.
- */
-static void maya_ring_rotate(struct maya44ex *chip, int eng, unsigned int base)
-{
-  u8 *ring = chip->ring[eng].area;
-  unsigned int off = base * FRAME_BYTES;
-
-  memcpy(chip->scratch, ring, RING_BYTES);
-  memcpy(ring + off, chip->scratch, RING_BYTES - off);
-  memcpy(ring, chip->scratch + RING_BYTES - off, off);
 }
 
 /**
@@ -662,8 +643,8 @@ static void maya_ring_rotate(struct maya44ex *chip, int eng, unsigned int base)
  * @return 0 on success, -EBUSY for a rate conflict, -EINVAL for an unsupported
  *         command or rate, or another negative error from group startup.
  *
- * The engine group starts for the first stream and stops after the last.
- * Joining playback rings are rotated to the current engine position.
+ * Each stream controls its own engine. Shared resources are configured for
+ * the first stream and the clock is stopped after the last.
  */
 static int maya_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
 {
@@ -677,18 +658,17 @@ static int maya_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
   spin_lock_irqsave(&chip->lock, flags);
   switch (cmd) {
   case SNDRV_PCM_TRIGGER_START:
+    if (st->running)
+      break;
     if (!chip->group_running) {
       chip->rate = ss->runtime->rate;
-      err = maya_group_start(chip);
-      st->base = 0;
+      err = maya_group_setup(chip);
     } else if (chip->rate != ss->runtime->rate) {
       err = -EBUSY;
-    } else {
-      st->base = maya_engine_frames(chip, eng) % RING_FRAMES;
-      if (st->base && playback)
-        maya_ring_rotate(chip, eng, st->base);
     }
     if (!err) {
+      maya_engine_setup(chip, eng);
+      maya_engine_start(chip, eng);
       st->running = true;
       chip->nrunning++;
     }
@@ -696,6 +676,7 @@ static int maya_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
   case SNDRV_PCM_TRIGGER_STOP:
     if (!st->running)
       break;
+    maya_engine_stop(chip, eng);
     st->running = false;
     chip->nrunning--;
     if (playback)
@@ -711,17 +692,15 @@ static int maya_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
 }
 
 /**
- * @brief Report the engine position relative to the stream's starting frame.
+ * @brief Report the independently started engine's ring position.
  * @param ss ALSA substream.
  * @return Stream-relative position in frames.
  */
 static snd_pcm_uframes_t maya_pcm_pointer(struct snd_pcm_substream *ss)
 {
   struct maya44ex *chip = snd_pcm_substream_chip(ss);
-  struct maya_stream *st = maya_stream_of(chip, ss);
-  unsigned int frames = maya_engine_frames(chip, maya_engine_of(ss));
 
-  return (frames + RING_FRAMES - st->base) % RING_FRAMES;
+  return maya_engine_frames(chip, maya_engine_of(ss));
 }
 
 /**
@@ -738,14 +717,13 @@ static int maya_pcm_copy(struct snd_pcm_substream *ss, int channel,
        unsigned long bytes)
 {
   struct maya44ex *chip = snd_pcm_substream_chip(ss);
-  struct maya_stream *st = maya_stream_of(chip, ss);
   bool playback = ss->stream == SNDRV_PCM_STREAM_PLAYBACK;
   u8 *ring = chip->ring[maya_engine_of(ss)].area;
   unsigned long frame = pos / FRAME_BYTES;
   unsigned long frames = bytes / FRAME_BYTES;
 
   while (frames) {
-    unsigned long idx = (frame + st->base) % RING_FRAMES;
+    unsigned long idx = frame % RING_FRAMES;
     unsigned long n = min(frames, RING_FRAMES - idx);
     size_t len = n * FRAME_BYTES;
     size_t done;
@@ -763,7 +741,7 @@ static int maya_pcm_copy(struct snd_pcm_substream *ss, int channel,
 }
 
 /**
- * @brief Zero a playback ring region, handling wraparound and the stream base.
+ * @brief Zero a playback ring region, handling wraparound.
  * @param ss ALSA substream.
  * @param channel ALSA channel argument (unused for interleaved audio).
  * @param pos Byte offset in the stream buffer.
@@ -774,13 +752,12 @@ static int maya_pcm_silence(struct snd_pcm_substream *ss, int channel,
           unsigned long pos, unsigned long bytes)
 {
   struct maya44ex *chip = snd_pcm_substream_chip(ss);
-  struct maya_stream *st = maya_stream_of(chip, ss);
   u8 *ring = chip->ring[maya_engine_of(ss)].area;
   unsigned long frame = pos / FRAME_BYTES;
   unsigned long frames = bytes / FRAME_BYTES;
 
   while (frames) {
-    unsigned long idx = (frame + st->base) % RING_FRAMES;
+    unsigned long idx = frame % RING_FRAMES;
     unsigned long n = min(frames, RING_FRAMES - idx);
 
     memset(ring + idx * FRAME_BYTES, 0, n * FRAME_BYTES);
@@ -843,11 +820,13 @@ static irqreturn_t maya_interrupt(int irq, void *dev_id)
   u32 cause;
   int n, i, j = 0;
 
-  cause = maya_r32(chip, REG_IRQ_CAUSE);
-  if (!cause || cause == U32_MAX)
-    return IRQ_NONE;
-
+  
   spin_lock_irqsave(&chip->lock, flags);
+  cause = maya_r32(chip, REG_IRQ_CAUSE);
+  if (!cause || cause == U32_MAX) {
+    spin_unlock_irqrestore(&chip->lock, flags);
+    return IRQ_NONE;
+  }
   for (n = 0; n < NUM_ENGINES; n++) {
     if (!(cause & BIT(n)))
       continue;
@@ -1148,7 +1127,6 @@ static void maya_chip_free(struct snd_card *card)
       snd_dma_free_pages(&chip->ring[n]);
   if (chip->tables.area)
     snd_dma_free_pages(&chip->tables);
-  kfree(chip->scratch);
   if (chip->iobase)
     pci_iounmap(chip->pci, chip->iobase);
   pci_release_regions(chip->pci);
@@ -1210,10 +1188,6 @@ static int maya_chip_create(struct snd_card *card, struct pci_dev *pci)
           TABLE_AREA_BYTES, &chip->tables);
   if (err < 0)
     return err;
-  chip->scratch = kmalloc(RING_BYTES, GFP_KERNEL);
-  if (!chip->scratch)
-    return -ENOMEM;
-
   err = maya_chip_init(chip);
   if (err < 0)
     return err;
