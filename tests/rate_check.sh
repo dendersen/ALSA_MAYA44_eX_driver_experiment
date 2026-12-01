@@ -1,6 +1,6 @@
 #!/bin/bash
 # Verify real hardware rates when switching rates back to back on one module load.
-cd "$(dirname "$0")" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 systemctl --user stop pipewire.socket pipewire-pulse.socket wireplumber pipewire pipewire-pulse
 sudo rmmod snd_maya44ex 2>/dev/null
 sudo insmod ./snd-maya44ex.ko unverified_rates=1 || exit 1

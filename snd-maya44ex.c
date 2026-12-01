@@ -27,6 +27,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mutex.h>
+#include <linux/log2.h>
 #include <linux/uio.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -42,6 +43,7 @@ static int index[SNDRV_CARDS] = SNDRV_DEFAULT_IDX;
 static char *id[SNDRV_CARDS] = SNDRV_DEFAULT_STR;
 static bool enable[SNDRV_CARDS] = SNDRV_DEFAULT_ENABLE_PNP;
 static bool unverified_rates;
+static unsigned int ring_periods = 2;
 
 module_param_array(index, int, NULL, 0444);
 MODULE_PARM_DESC  (index, "Index value for the MAYA44 eX card.");
@@ -52,6 +54,9 @@ MODULE_PARM_DESC  (enable, "Enable the MAYA44 eX card.");
 module_param      (unverified_rates, bool, 0444);
 MODULE_PARM_DESC  (unverified_rates,
      "Also offer 88.2/96 kHz (clock timed, codec side not proven).");
+module_param      (ring_periods, uint, 0444);
+MODULE_PARM_DESC  (ring_periods,
+     "1024-frame periods per DMA ring: 2 (default), 4 or 8 (experimental).");
 
 #define PCI_VENDOR_ID_ESI      0x19fe
 #define PCI_DEVICE_ID_MAYA44EX 0x7000
@@ -106,11 +111,13 @@ MODULE_PARM_DESC  (unverified_rates,
 #define ENG_OUT12              2
 #define ENG_OUT34              3
 
-#define RING_BYTES             0x4000
 #define PERIOD_BYTES           0x2000
 #define FRAME_BYTES            8 /* stereo, 32 bit per sample */
-#define RING_FRAMES           (RING_BYTES / FRAME_BYTES)
 #define PERIOD_FRAMES          1024
+#define MAX_RING_PERIODS       8
+/* The ring and the ALSA buffer are always exactly ring_periods periods. */
+#define RING_BYTES            ((size_t)ring_periods * PERIOD_BYTES)
+#define RING_FRAMES           (ring_periods * PERIOD_FRAMES)
 #define SG_STRIDE              0x100
 #define SHARED_OFFSET          0xa00
 #define TABLE_AREA_BYTES       0x1000
@@ -370,7 +377,7 @@ static void maya_engine_setup(struct maya44ex *chip, int n)
   int i;
 
   memset(sg, 0, SG_STRIDE);
-  for (i = 0; i < RING_BYTES / PERIOD_BYTES; i++) {
+  for (i = 0; i < ring_periods; i++) {
     dma_addr_t a = chip->ring[n].addr + i * PERIOD_BYTES;
 
     sg[i * 4 + 0] = cpu_to_le32(lower_32_bits(a));
@@ -395,18 +402,17 @@ static void maya_engine_setup(struct maya44ex *chip, int n)
 }
 
 /**
- * @brief Start one configured engine, enabling period interrupts.
+ * @brief Arm a configured engine before the final start write.
  * @param chip Card state.
  * @param n Engine index.
  */
-static void maya_engine_start(struct maya44ex *chip, int n)
+static void maya_engine_arm(struct maya44ex *chip, int n)
 {
   u32 b = ENG_BASE(n);
 
   maya_w8(chip, b + ENG_STATUS, 0xff);
   maya_w8(chip, ENG_STATE(n), 7);
   maya_r32(chip, b + ENG_CTRL);
-  maya_w8(chip, b + ENG_CTRL, 2);
 }
 
 /**
@@ -428,11 +434,12 @@ static void maya_engine_stop(struct maya44ex *chip, int n)
  * @brief Program the shared clock for an allowed rate.
  * @param chip Card state.
  * @param rate Sample rate in Hz.
- * @return 0 on success, or -EINVAL if the rate is not allowed.
+ * @return 0 on success, -EINVAL for an unsupported rate, or -ENODEV on device loss.
  */
 static int maya_set_rate(struct maya44ex *chip, unsigned int rate)
 {
   int i, n;
+  u32 status;
 
   for (i = 0; i < ARRAY_SIZE(maya_rates); i++)
     if (maya_rates[i].rate == rate &&
@@ -445,15 +452,18 @@ static int maya_set_rate(struct maya44ex *chip, unsigned int rate)
     maya_w16(chip, REG_RATE_CLK(n), maya_rates[i].clk);
   maya_w8(chip, REG_ROUTE, 0x2a);
   maya_w32(chip, REG_CLOCK_SEL, 0x80000000 | maya_rates[i].sel);
-  /* write-1-to-clear */
-  maya_w32(chip, REG_CLOCK_STAT, maya_r32(chip, REG_CLOCK_STAT));
+  status = maya_r32(chip, REG_CLOCK_STAT);
+  if (status == U32_MAX)
+    return -ENODEV;
+  /* Status is write-1-to-clear; no clock-lock bit has been identified. */
+  maya_w32(chip, REG_CLOCK_STAT, status);
   return 0;
 }
 
 /**
  * @brief Configure shared DMA resources and the clock at chip->rate.
  * @param chip Card state.
- * @return 0 on success, or a negative error if the rate is not allowed.
+ * @return 0 on success, or the shared clock configuration error.
  *
  * Called with chip->lock held.
  */
@@ -502,14 +512,14 @@ static void maya_group_stop(struct maya44ex *chip)
  * @brief Read the current ring position of an engine.
  * @param chip Card state.
  * @param n Engine index.
- * @return Ring position in frames, or 0 if the device is gone.
+ * @return Ring position in frames, or ALSA's XRUN sentinel on device loss.
  */
-static unsigned int maya_engine_frames(struct maya44ex *chip, int n)
+static snd_pcm_uframes_t maya_engine_frames(struct maya44ex *chip, int n)
 {
   u32 pos = maya_r32(chip, ENG_BASE(n) + ENG_POS);
 
   if (pos == U32_MAX) /* device gone */
-    return 0;
+    return SNDRV_PCM_POS_XRUN;
   return (pos % RING_BYTES) / FRAME_BYTES;
 }
 
@@ -530,11 +540,9 @@ static const struct snd_pcm_hardware maya_pcm_hw = {
   .rate_max = 96000,
   .channels_min = 2,
   .channels_max = 2,
-  .buffer_bytes_max = RING_BYTES,
   .period_bytes_min = PERIOD_BYTES,
   .period_bytes_max = PERIOD_BYTES,
-  .periods_min = 2,
-  .periods_max = 2,
+  /* buffer_bytes_max and periods_min/max are set from ring_periods */
 };
 
 /**
@@ -573,6 +581,9 @@ static int maya_pcm_open(struct snd_pcm_substream *ss)
   int err;
 
   runtime->hw = maya_pcm_hw;
+  runtime->hw.buffer_bytes_max = RING_BYTES;
+  runtime->hw.periods_min = ring_periods;
+  runtime->hw.periods_max = ring_periods;
   err = snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
            unverified_rates ? &maya_constraint_all :
            &maya_constraint_verified);
@@ -643,22 +654,42 @@ static int maya_pcm_prepare(struct snd_pcm_substream *ss)
  * @return 0 on success, -EBUSY for a rate conflict, -EINVAL for an unsupported
  *         command or rate, or another negative error from group startup.
  *
- * Each stream controls its own engine. Shared resources are configured for
- * the first stream and the clock is stopped after the last.
+ * Linked streams on this card are armed before any of their engines are
+ * started. The clock is stopped after the last stream stops.
  */
 static int maya_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
 {
   struct maya44ex *chip = snd_pcm_substream_chip(ss);
   struct maya_stream *st = maya_stream_of(chip, ss);
-  bool playback = ss->stream == SNDRV_PCM_STREAM_PLAYBACK;
   int eng = maya_engine_of(ss);
+  struct snd_pcm_substream *member;
+  unsigned int starts = 0;
+  bool local_group = true;
   int err = 0;
   unsigned long flags;
 
   spin_lock_irqsave(&chip->lock, flags);
   switch (cmd) {
   case SNDRV_PCM_TRIGGER_START:
-    if (st->running)
+    /* A foreign driver may fail later; let ALSA roll back those groups
+     * one substream at a time.
+     */
+    snd_pcm_group_for_each_entry(member, ss)
+      if (member->pcm->card != chip->card) {
+        local_group = false;
+        break;
+      }
+    snd_pcm_group_for_each_entry(member, ss) {
+      if (!local_group && member != ss)
+        continue;
+      if (member->runtime->rate != ss->runtime->rate) {
+        err = -EBUSY;
+        break;
+      }
+      if (!maya_stream_of(chip, member)->running)
+        starts |= BIT(maya_engine_of(member));
+    }
+    if (err)
       break;
     if (!chip->group_running) {
       chip->rate = ss->runtime->rate;
@@ -666,21 +697,36 @@ static int maya_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
     } else if (chip->rate != ss->runtime->rate) {
       err = -EBUSY;
     }
-    if (!err) {
+    if (err)
+      break;
+    for (eng = 0; eng < NUM_ENGINES; eng++) {
+      if (!(starts & BIT(eng)))
+        continue;
       maya_engine_setup(chip, eng);
-      maya_engine_start(chip, eng);
+      maya_engine_arm(chip, eng);
+    }
+    /* No known hardware broadcast: minimize, but do not promise zero skew. */
+    for (eng = 0; eng < NUM_ENGINES; eng++)
+      if (starts & BIT(eng))
+        maya_w8(chip, ENG_BASE(eng) + ENG_CTRL, 2);
+    snd_pcm_group_for_each_entry(member, ss) {
+      if (!local_group && member != ss)
+        continue;
+      snd_pcm_trigger_done(member, ss);
+      st = maya_stream_of(chip, member);
+      if (st->running)
+        continue;
       st->running = true;
       chip->nrunning++;
     }
     break;
   case SNDRV_PCM_TRIGGER_STOP:
+  case SNDRV_PCM_TRIGGER_SUSPEND:
     if (!st->running)
       break;
     maya_engine_stop(chip, eng);
     st->running = false;
     chip->nrunning--;
-    if (playback)
-      memset(chip->ring[eng].area, 0, RING_BYTES);
     if (!chip->nrunning)
       maya_group_stop(chip);
     break;
@@ -815,43 +861,35 @@ static int maya_pcm_new(struct maya44ex *chip)
 static irqreturn_t maya_interrupt(int irq, void *dev_id)
 {
   struct maya44ex *chip = dev_id;
-  struct snd_pcm_substream *elapsed[NUM_PAIRS][NUM_DIRECTIONS];
+  struct snd_pcm_substream *elapsed[NUM_ENGINES];
   unsigned long flags;
   u32 cause;
-  int n, i, j = 0;
+  int n, count = 0;
 
-  
   spin_lock_irqsave(&chip->lock, flags);
   cause = maya_r32(chip, REG_IRQ_CAUSE);
-  if (!cause || cause == U32_MAX) {
+  if (!(cause & GENMASK(NUM_ENGINES - 1, 0)) || cause == U32_MAX) {
     spin_unlock_irqrestore(&chip->lock, flags);
     return IRQ_NONE;
   }
   for (n = 0; n < NUM_ENGINES; n++) {
+    int dir = n >= ENG_OUT12 ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
+    struct maya_stream *st = &chip->stream[n % NUM_PAIRS][dir];
+
     if (!(cause & BIT(n)))
       continue;
     maya_r8(chip, ENG_BASE(n) + ENG_STATUS);
-    /* re-arm, as the vendor ISR does */
+    if (!st->running) {
+      maya_w8(chip, ENG_BASE(n) + ENG_STATUS, 0xff);
+      continue;
+    }
     maya_w8(chip, ENG_STATE(n), 7);
+    elapsed[count++] = st->substream;
   }
-  for (i = 0; i < NUM_PAIRS; i++)
-    for (j = 0; j < NUM_DIRECTIONS; j++)
-      if (chip->stream[i][j].running)
-        elapsed[i][j] = chip->stream[i][j].substream;
-      else
-        elapsed[i][j] = NULL;
   spin_unlock_irqrestore(&chip->lock, flags);
 
-  for (i = 0; i < NUM_PAIRS; i++){
-    for (j = 0; j < NUM_DIRECTIONS; j++){
-      if (elapsed[i][j]){
-        n = maya_engine_of(elapsed[i][j]);
-        if (cause & BIT(n)){
-          snd_pcm_period_elapsed(elapsed[i][j]);
-        }
-      }
-    }
-  }
+  for (n = 0; n < count; n++)
+    snd_pcm_period_elapsed(elapsed[n]);
   return IRQ_HANDLED;
 }
 
@@ -1144,6 +1182,13 @@ static int maya_chip_create(struct snd_card *card, struct pci_dev *pci)
   struct maya44ex *chip = card->private_data;
   int n, err;
 
+  /* ENG_POS is reduced modulo the ring, and the SG table has 16 slots */
+  if (ring_periods < 2 || ring_periods > MAX_RING_PERIODS ||
+      !is_power_of_2(ring_periods)) {
+    dev_err(&pci->dev, "ring_periods must be 2, 4 or 8\n");
+    return -EINVAL;
+  }
+
   chip->card = card;
   chip->pci = pci;
   chip->irq = -1;
@@ -1209,24 +1254,25 @@ static int maya_chip_create(struct snd_card *card, struct pci_dev *pci)
 /**
  * @brief Suspend PCM streams, stop the chip and clear running-stream state.
  * @param dev PCI device being suspended.
- * @return Always 0.
+ * @return 0 on success, or an ALSA suspend error.
  */
 static int __maybe_unused maya_suspend(struct device *dev)
 {
   struct snd_card *card = dev_get_drvdata(dev);
   struct maya44ex *chip = card->private_data;
-  int pair, dir;
+  int pair, err;
 
   snd_power_change_state(card, SNDRV_CTL_POWER_D3hot);
-  for (pair = 0; pair < NUM_PAIRS; pair++)
-    snd_pcm_suspend_all(chip->pcm[pair]);
+  for (pair = 0; pair < NUM_PAIRS; pair++) {
+    err = snd_pcm_suspend_all(chip->pcm[pair]);
+    if (err < 0) {
+      dev_err(dev, "PCM %d suspend failed: %d\n", pair, err);
+      snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+      return err;
+    }
+  }
   maya_chip_stop(chip);
-
-  /* suspended streams are re-prepared and restarted by user space */
-  for (pair = 0; pair < NUM_PAIRS; pair++)
-    for (dir = 0; dir < 2; dir++)
-      chip->stream[pair][dir].running = false;
-  chip->nrunning = 0;
+  synchronize_irq(chip->irq);
   return 0;
 }
 

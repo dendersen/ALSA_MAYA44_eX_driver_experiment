@@ -1,3 +1,5 @@
+cd "$(dirname "$0")/.." || exit 1
+
 echo building snd-maya44ex
 make -j$(nproc)
 

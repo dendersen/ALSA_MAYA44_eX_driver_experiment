@@ -2,7 +2,7 @@
 # Crackle test: play a sine straight to the card (PipeWire stopped) and let
 # aplay report underruns. Phase 1 = one pair, phase 2 = both pairs, the second
 # stream joining 3 s later (the "late joiner" case).
-cd "$(dirname "$0")" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 RATE=${1:-48000}
 DUR=${2:-20}
 
